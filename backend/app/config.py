@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     s3_bucket: str = ""
 
     celery_broker_url: str = "redis://localhost:6379/0"
+    llm_model: str = ""
 
     cors_origins: str = "*"
 

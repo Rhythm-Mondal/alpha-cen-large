@@ -6,6 +6,8 @@ from .config import get_settings
 
 _settings = get_settings()
 
+PROCESS_DOCUMENT_TASK = "app.tasks.process_document"
+
 celery_app = Celery(
     "alpha_cen_large",
     broker=_settings.celery_broker_url,

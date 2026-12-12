@@ -337,6 +337,8 @@ async def update_extracted_info(
         raise HTTPException(status_code=404, detail="Extracted data not found")
 
     updates = body.model_dump(mode="json", exclude_unset=True)
+    if updates.get("extras") is None:
+        updates.pop("extras", None)
     require_review = updates.pop("require_review", None)
     approved = updates.pop("approved", None)
 

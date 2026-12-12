@@ -82,3 +82,8 @@ class StorageAdapter(ABC):
 
     def ensure_ready(self) -> None:
         """Run provider-specific startup checks."""
+
+    def read(self, key: str) -> bytes:
+        raise StorageNotImplementedError(
+            f"Storage backend '{self.name}' does not support reading"
+        )

@@ -60,6 +60,9 @@ services:
     build: ./backend
     image: alpha-cen-large-backend:latest
     restart: unless-stopped
+    env_file:
+      - path: ./backend/.env
+        required: false
     command:
       - python
       - -m

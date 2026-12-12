@@ -4,9 +4,9 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .celery_app import PROCESS_DOCUMENT_TASK, celery_app
 from .models import Document, DocumentProcessLog
 from .schemas import ProcessingStatus
-from .tasks import process_document
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +30,14 @@ async def enqueue_processing(
     )
     db.add(queued_log)
     await db.commit()
+    if queued_log.serial is None:
+        await db.refresh(queued_log)
 
     try:
-        process_document.delay(document.id.hex)
+        celery_app.send_task(
+            PROCESS_DOCUMENT_TASK,
+            args=[document.id.hex, queued_log.serial],
+        )
     except Exception as exc:
         logger.exception(
             "Failed to enqueue processing for document %s", document.id.hex
@@ -41,6 +46,7 @@ async def enqueue_processing(
             document_id=document.id,
             status=ProcessingStatus.failed.value,
             error_message={
+                "code": "enqueue_failed",
                 "message": "Failed to enqueue processing task",
                 "type": type(exc).__name__,
                 "error": str(exc),

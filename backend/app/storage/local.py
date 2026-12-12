@@ -31,6 +31,9 @@ class LocalStorageAdapter(StorageAdapter):
     def ensure_ready(self) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
 
+    def read(self, key: str) -> bytes:
+        return self._resolve_key(key).read_bytes()
+
     def prepare_upload(
         self,
         *,

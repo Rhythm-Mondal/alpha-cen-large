@@ -103,6 +103,7 @@ class ExtractedLineItem(BaseModel):
     unit_price: Decimal | None = None
     tax: Decimal | None = None
     total_price: Decimal | None = None
+    extras: dict[str, str] = Field(default_factory=dict)
 
 
 class ExtractedInfo(BaseModel):
@@ -114,6 +115,7 @@ class ExtractedInfo(BaseModel):
     total: Decimal | None = None
     currency: str | None = None
     line_items: list[ExtractedLineItem] | None = None
+    extras: dict[str, str] = Field(default_factory=dict)
 
 
 class ExtractedInfoUpdate(BaseModel):
@@ -125,6 +127,7 @@ class ExtractedInfoUpdate(BaseModel):
     total: Decimal | None = None
     currency: str | None = None
     line_items: list[ExtractedLineItem] | None = None
+    extras: dict[str, str] | None = None
     require_review: bool | None = None
     approved: bool | None = None
 
