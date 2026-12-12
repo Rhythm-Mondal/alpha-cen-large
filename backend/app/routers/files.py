@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import mimetypes
+import re
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import func, literal_column, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_jwt
 from ..config import get_settings
+from ..db import get_db
+from ..models import Document
 from ..schemas import (
     ExtractedInfo,
     ExtractedInfoResponse,
@@ -22,9 +28,10 @@ from ..schemas import (
     UploadRequestResponse,
 )
 from ..storage import StorageNotImplementedError, get_storage_adapter
-from ..store import FileRecord, store
 
 router = APIRouter(tags=["files"], dependencies=[Depends(require_jwt)])
+
+_SEARCH_SEPARATORS = re.compile(r"[._-]+")
 
 
 def _safe_filename(raw: str) -> str:
@@ -37,32 +44,29 @@ def _safe_filename(raw: str) -> str:
     return name
 
 
-def _get_record(file_id: str) -> FileRecord:
-    record = store.get(file_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="File not found")
-    return record
+def _normalize_search(value: str) -> str:
+    return _SEARCH_SEPARATORS.sub(" ", value).strip()
 
 
-def _to_summary(record: FileRecord) -> FileSummary:
+def _to_summary(document: Document) -> FileSummary:
     return FileSummary(
-        file_id=record.file_id,
-        filename=record.filename,
-        content_type=record.content_type,
-        size=record.size,
-        status=record.status,
-        created_at=record.created_at,
-        updated_at=record.updated_at,
+        file_id=document.id.hex,
+        filename=document.filename,
+        content_type=document.content_type,
+        size=document.size_bytes,
+        status=FileStatus(document.status),
+        created_at=document.created_at,
+        updated_at=document.updated_at,
     )
 
 
-def _require_extracted_info(record: FileRecord) -> ExtractedInfo:
-    if record.status != FileStatus.completed:
-        raise HTTPException(
-            status_code=409,
-            detail="Extracted info is available only after processing completes",
-        )
-    return ExtractedInfo.model_validate(record.extracted_info or {})
+def _stub_extracted_info() -> ExtractedInfo:
+    return ExtractedInfo(
+        summary="Stub extracted summary.",
+        keywords=["stub", "document"],
+        entities=["Example Entity"],
+        metadata={},
+    )
 
 
 @router.post(
@@ -71,7 +75,9 @@ def _require_extracted_info(record: FileRecord) -> ExtractedInfo:
     status_code=201,
 )
 async def create_upload_request(
-    body: UploadRequest, request: Request
+    body: UploadRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
 ) -> UploadRequestResponse:
     settings = get_settings()
     if len(body.files) > settings.max_files_per_request:
@@ -102,10 +108,11 @@ async def create_upload_request(
     base_url = settings.public_base_url.rstrip("/") or str(request.base_url).rstrip("/")
     adapter = get_storage_adapter()
 
-    records: list[FileRecord] = []
+    documents: list[Document] = []
     descriptors: list[UploadDescriptor] = []
     for filename, content_type, declared_size in validated:
-        file_id = uuid4().hex
+        document_id = uuid4()
+        file_id = document_id.hex
         try:
             target = adapter.prepare_upload(
                 file_id=file_id,
@@ -116,22 +123,22 @@ async def create_upload_request(
         except StorageNotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from None
 
-        record = FileRecord(
-            file_id=file_id,
-            filename=filename,
-            content_type=content_type,
-            size=declared_size,
-            status=FileStatus.awaiting_upload,
-            storage_backend=adapter.name,
-            storage_key=target.key,
-            upload_policy_expires_at=target.expires_at,
+        documents.append(
+            Document(
+                id=document_id,
+                filename=filename,
+                content_type=content_type,
+                size_bytes=declared_size,
+                storage_service=adapter.name,
+                storage_key=target.key,
+                status=FileStatus.awaiting_upload.value,
+            )
         )
-        records.append(record)
         descriptors.append(
             UploadDescriptor(
                 file_id=file_id,
                 filename=filename,
-                status=record.status,
+                status=FileStatus.awaiting_upload,
                 upload=UploadInfo(
                     url=target.url,
                     method=target.method,
@@ -141,8 +148,8 @@ async def create_upload_request(
             )
         )
 
-    for record in records:
-        store.create(record)
+    db.add_all(documents)
+    await db.commit()
 
     return UploadRequestResponse(uploads=descriptors)
 
@@ -152,50 +159,64 @@ async def list_files(
     search: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
 ) -> FileListResponse:
-    total, records = store.list(search=search, limit=limit, offset=offset)
-    return FileListResponse(total=total, items=[_to_summary(record) for record in records])
+    normalized_search = _normalize_search(search) if search else ""
+    filters = []
+    if normalized_search:
+        tsquery = func.plainto_tsquery(
+            literal_column("'simple'::regconfig"), normalized_search
+        )
+        filters.append(Document.ts_vector.op("@@")(tsquery))
 
+    count_statement = select(func.count()).select_from(Document)
+    if filters:
+        count_statement = count_statement.where(*filters)
+    total = await db.scalar(count_statement) or 0
+
+    statement = select(Document)
+    if filters:
+        statement = statement.where(*filters)
+    statement = statement.order_by(Document.created_at.desc()).offset(offset).limit(limit)
+
+    result = await db.scalars(statement)
+    documents = result.all()
+
+    return FileListResponse(
+        total=total, items=[_to_summary(document) for document in documents]
+    )
+
+
+# The endpoints below are stubs until processing is implemented. They are
+# intentionally not backed by the database or by any persisted state.
 
 @router.get("/files/{file_id}/status", response_model=FileStatusResponse)
 async def get_file_status(file_id: str) -> FileStatusResponse:
-    record = _get_record(file_id)
     return FileStatusResponse(
-        file_id=record.file_id,
-        status=record.status,
-        error=record.error,
-        updated_at=record.updated_at,
+        file_id=file_id,
+        status=FileStatus.uploaded,
+        error=None,
+        updated_at=datetime.now(timezone.utc),
     )
 
 
 @router.post("/files/{file_id}/reprocess", response_model=ReprocessResponse)
 async def reprocess_file(file_id: str) -> ReprocessResponse:
-    record = _get_record(file_id)
-    if record.status == FileStatus.awaiting_upload:
-        raise HTTPException(status_code=409, detail="File has not been uploaded yet")
-    if record.status in (FileStatus.queued, FileStatus.processing):
-        raise HTTPException(
-            status_code=409, detail="File processing is already queued or running"
-        )
-
-    store.touch(record, status=FileStatus.queued, extracted_info=None, error=None)
     return ReprocessResponse(
-        file_id=record.file_id,
-        status=record.status,
-        detail="File queued for reprocessing. The processing worker is not implemented yet.",
-        updated_at=record.updated_at,
+        file_id=file_id,
+        status=FileStatus.queued,
+        detail="Stub response: processing is not implemented yet.",
+        updated_at=datetime.now(timezone.utc),
     )
 
 
 @router.get("/files/{file_id}/extracted-info", response_model=ExtractedInfoResponse)
 async def get_extracted_info(file_id: str) -> ExtractedInfoResponse:
-    record = _get_record(file_id)
-    extracted_info = _require_extracted_info(record)
     return ExtractedInfoResponse(
-        file_id=record.file_id,
-        status=record.status,
-        extracted_info=extracted_info,
-        updated_at=record.updated_at,
+        file_id=file_id,
+        status=FileStatus.completed,
+        extracted_info=_stub_extracted_info(),
+        updated_at=datetime.now(timezone.utc),
     )
 
 
@@ -203,17 +224,11 @@ async def get_extracted_info(file_id: str) -> ExtractedInfoResponse:
 async def update_extracted_info(
     file_id: str, body: ExtractedInfoUpdate
 ) -> ExtractedInfoResponse:
-    record = _get_record(file_id)
-    current = _require_extracted_info(record)
-
-    merged = current.model_dump()
+    merged = _stub_extracted_info().model_dump()
     merged.update(body.model_dump(exclude_unset=True))
-    updated = ExtractedInfo.model_validate(merged)
-    store.touch(record, extracted_info=updated.model_dump())
-
     return ExtractedInfoResponse(
-        file_id=record.file_id,
-        status=record.status,
-        extracted_info=updated,
-        updated_at=record.updated_at,
+        file_id=file_id,
+        status=FileStatus.completed,
+        extracted_info=ExtractedInfo.model_validate(merged),
+        updated_at=datetime.now(timezone.utc),
     )

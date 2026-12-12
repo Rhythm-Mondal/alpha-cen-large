@@ -1,6 +1,13 @@
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from datetime import datetime, timezone
 
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..db import get_db
+from ..models import Document
+from ..schemas import FileStatus
 from ..storage import (
     StorageError,
     StorageNotImplementedError,
@@ -9,7 +16,6 @@ from ..storage import (
     UploadTooSmallError,
     get_storage_adapter,
 )
-from ..store import store
 
 router = APIRouter(tags=["uploads"])
 
@@ -20,12 +26,13 @@ async def upload_file(
     policy: str = Form(...),
     signature: str = Form(...),
     file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
 ) -> Response:
-    record = store.get_by_key(key)
-    if record is None:
+    document = await db.scalar(select(Document).where(Document.storage_key == key))
+    if document is None:
         raise HTTPException(status_code=404, detail="Unknown upload key")
 
-    if not store.reserve_upload(record):
+    if document.status != FileStatus.awaiting_upload.value:
         raise HTTPException(
             status_code=409, detail="Upload already completed or in progress"
         )
@@ -38,30 +45,27 @@ async def upload_file(
             signature=signature,
             source=file,
         )
-        store.finish_upload(
-            record,
-            size=stored.size,
-            content_type=stored.content_type
-            or record.content_type
-            or "application/octet-stream",
+        document.size_bytes = stored.size
+        document.content_type = (
+            stored.content_type
+            or document.content_type
+            or "application/octet-stream"
         )
+        document.status = FileStatus.uploaded.value
+        document.uploaded_at = datetime.now(timezone.utc)
+        await db.commit()
     except UploadRejectedError as exc:
-        store.cancel_upload(record)
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except UploadTooLargeError as exc:
-        store.cancel_upload(record)
         raise HTTPException(status_code=413, detail=str(exc)) from None
     except UploadTooSmallError as exc:
-        store.cancel_upload(record)
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except StorageNotImplementedError as exc:
-        store.cancel_upload(record)
         raise HTTPException(status_code=501, detail=str(exc)) from None
     except StorageError as exc:
-        store.cancel_upload(record)
         raise HTTPException(status_code=500, detail=str(exc)) from None
     except Exception:
-        store.cancel_upload(record)
+        await db.rollback()
         raise
     finally:
         await file.close()
