@@ -7,12 +7,13 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, literal_column, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_jwt
 from ..config import get_settings
 from ..db import get_db
-from ..models import Document, DocumentProcessLog
+from ..models import Document, DocumentProcessLog, ExtractedData
 from ..schemas import (
     ExtractedInfo,
     ExtractedInfoResponse,
@@ -64,12 +65,21 @@ def _to_summary(document: Document) -> FileSummary:
     )
 
 
-def _stub_extracted_info() -> ExtractedInfo:
-    return ExtractedInfo(
-        summary="Stub extracted summary.",
-        keywords=["stub", "document"],
-        entities=["Example Entity"],
-        metadata={},
+def _parse_document_id(file_id: str) -> UUID:
+    try:
+        return UUID(file_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Extracted data not found") from None
+
+
+def _extracted_data_response(record: ExtractedData) -> ExtractedInfoResponse:
+    return ExtractedInfoResponse(
+        file_id=record.document_id.hex,
+        extracted_info=ExtractedInfo.model_validate(record.data or {}),
+        require_review=record.require_review,
+        approved=record.approved,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
     )
 
 
@@ -245,8 +255,8 @@ async def get_processing_status(
     return ProcessingStatusBatchResponse(items=items)
 
 
-# The endpoints below are stubs until processing is implemented. They are
-# intentionally not backed by the database or by any persisted state.
+# The status and reprocess endpoints are stubs until processing is implemented.
+# They are intentionally not backed by the database or by any persisted state.
 
 @router.get("/files/{file_id}/status", response_model=FileStatusResponse)
 async def get_file_status(file_id: str) -> FileStatusResponse:
@@ -269,24 +279,45 @@ async def reprocess_file(file_id: str) -> ReprocessResponse:
 
 
 @router.get("/files/{file_id}/extracted-info", response_model=ExtractedInfoResponse)
-async def get_extracted_info(file_id: str) -> ExtractedInfoResponse:
-    return ExtractedInfoResponse(
-        file_id=file_id,
-        status=FileStatus.completed,
-        extracted_info=_stub_extracted_info(),
-        updated_at=datetime.now(timezone.utc),
-    )
+async def get_extracted_info(
+    file_id: str, db: AsyncSession = Depends(get_db)
+) -> ExtractedInfoResponse:
+    record = await db.get(ExtractedData, _parse_document_id(file_id))
+    if record is None:
+        raise HTTPException(status_code=404, detail="Extracted data not found")
+    return _extracted_data_response(record)
 
 
 @router.patch("/files/{file_id}/extracted-info", response_model=ExtractedInfoResponse)
 async def update_extracted_info(
-    file_id: str, body: ExtractedInfoUpdate
+    file_id: str,
+    body: ExtractedInfoUpdate,
+    db: AsyncSession = Depends(get_db),
 ) -> ExtractedInfoResponse:
-    merged = _stub_extracted_info().model_dump()
-    merged.update(body.model_dump(exclude_unset=True))
-    return ExtractedInfoResponse(
-        file_id=file_id,
-        status=FileStatus.completed,
-        extracted_info=ExtractedInfo.model_validate(merged),
-        updated_at=datetime.now(timezone.utc),
-    )
+    record = await db.get(ExtractedData, _parse_document_id(file_id))
+    if record is None:
+        raise HTTPException(status_code=404, detail="Extracted data not found")
+
+    updates = body.model_dump(mode="json", exclude_unset=True)
+    require_review = updates.pop("require_review", None)
+    approved = updates.pop("approved", None)
+
+    if updates:
+        data = dict(record.data or {})
+        data.update(updates)
+        record.data = data
+    if require_review is not None:
+        record.require_review = require_review
+    if approved is not None:
+        record.approved = approved
+
+    if updates or require_review is not None or approved is not None:
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409, detail="Invoice number already exists"
+            ) from None
+
+    return _extracted_data_response(record)

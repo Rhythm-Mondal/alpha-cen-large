@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from enum import Enum
 from typing import Any
 
@@ -94,24 +95,46 @@ class FileStatusResponse(BaseModel):
     updated_at: datetime
 
 
+class ExtractedLineItem(BaseModel):
+    order: int | None = None
+    description: str | None = None
+    quantity: Decimal | None = None
+    unit: str | None = None
+    unit_price: Decimal | None = None
+    tax: Decimal | None = None
+    total_price: Decimal | None = None
+
+
 class ExtractedInfo(BaseModel):
-    summary: str | None = None
-    keywords: list[str] = Field(default_factory=list)
-    entities: list[str] = Field(default_factory=list)
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    invoice_number: str | None = None
+    invoice_date: date | None = None
+    supplier_name: str | None = None
+    subtotal: Decimal | None = None
+    tax: Decimal | None = None
+    total: Decimal | None = None
+    currency: str | None = None
+    line_items: list[ExtractedLineItem] | None = None
 
 
 class ExtractedInfoUpdate(BaseModel):
-    summary: str | None = None
-    keywords: list[str] | None = None
-    entities: list[str] | None = None
-    metadata: dict[str, Any] | None = None
+    invoice_number: str | None = None
+    invoice_date: date | None = None
+    supplier_name: str | None = None
+    subtotal: Decimal | None = None
+    tax: Decimal | None = None
+    total: Decimal | None = None
+    currency: str | None = None
+    line_items: list[ExtractedLineItem] | None = None
+    require_review: bool | None = None
+    approved: bool | None = None
 
 
 class ExtractedInfoResponse(BaseModel):
     file_id: str
-    status: FileStatus
     extracted_info: ExtractedInfo
+    require_review: bool
+    approved: bool
+    created_at: datetime
     updated_at: datetime
 
 
