@@ -14,6 +14,13 @@ class FileStatus(str, Enum):
     failed = "failed"
 
 
+class ProcessingStatus(str, Enum):
+    queued = "queued"
+    processing = "processing"
+    completed = "completed"
+    failed = "failed"
+
+
 class UploadFileSpec(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     content_type: str | None = None
@@ -62,6 +69,22 @@ class FileSummary(BaseModel):
 class FileListResponse(BaseModel):
     total: int
     items: list[FileSummary]
+
+
+class ProcessingState(BaseModel):
+    status: ProcessingStatus
+    error_message: dict[str, Any] | None = None
+    updated_at: datetime
+    log_serial: int
+
+
+class FileProcessingStatus(BaseModel):
+    file_id: str
+    processing: ProcessingState | None = None
+
+
+class ProcessingStatusBatchResponse(BaseModel):
+    items: list[FileProcessingStatus]
 
 
 class FileStatusResponse(BaseModel):

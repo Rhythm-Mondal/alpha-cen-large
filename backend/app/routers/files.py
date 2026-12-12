@@ -3,7 +3,7 @@ from __future__ import annotations
 import mimetypes
 import re
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, literal_column, select
@@ -12,15 +12,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import require_jwt
 from ..config import get_settings
 from ..db import get_db
-from ..models import Document
+from ..models import Document, DocumentProcessLog
 from ..schemas import (
     ExtractedInfo,
     ExtractedInfoResponse,
     ExtractedInfoUpdate,
     FileListResponse,
+    FileProcessingStatus,
     FileStatus,
     FileStatusResponse,
     FileSummary,
+    ProcessingState,
+    ProcessingStatus,
+    ProcessingStatusBatchResponse,
     ReprocessResponse,
     UploadDescriptor,
     UploadInfo,
@@ -185,6 +189,60 @@ async def list_files(
     return FileListResponse(
         total=total, items=[_to_summary(document) for document in documents]
     )
+
+
+@router.get(
+    "/files/processing-status",
+    response_model=ProcessingStatusBatchResponse,
+)
+async def get_processing_status(
+    ids: list[UUID] = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> ProcessingStatusBatchResponse:
+    unique_ids: list[UUID] = []
+    seen: set[UUID] = set()
+    for file_id in ids:
+        if file_id not in seen:
+            seen.add(file_id)
+            unique_ids.append(file_id)
+
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="At least one file id is required")
+    if len(unique_ids) > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="At most 200 file ids can be requested at once",
+        )
+
+    statement = (
+        select(DocumentProcessLog)
+        .where(DocumentProcessLog.document_id.in_(unique_ids))
+        .distinct(DocumentProcessLog.document_id)
+        .order_by(
+            DocumentProcessLog.document_id,
+            DocumentProcessLog.created_at.desc(),
+            DocumentProcessLog.serial.desc(),
+        )
+    )
+    logs = (await db.scalars(statement)).all()
+    latest_by_document = {log.document_id: log for log in logs}
+
+    items: list[FileProcessingStatus] = []
+    for document_id in unique_ids:
+        log = latest_by_document.get(document_id)
+        processing = None
+        if log is not None:
+            processing = ProcessingState(
+                status=ProcessingStatus(log.status),
+                error_message=log.error_message,
+                updated_at=log.created_at,
+                log_serial=log.serial,
+            )
+        items.append(
+            FileProcessingStatus(file_id=document_id.hex, processing=processing)
+        )
+
+    return ProcessingStatusBatchResponse(items=items)
 
 
 # The endpoints below are stubs until processing is implemented. They are
