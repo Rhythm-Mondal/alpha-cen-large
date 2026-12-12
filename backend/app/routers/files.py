@@ -14,6 +14,7 @@ from ..auth import require_jwt
 from ..config import get_settings
 from ..db import get_db
 from ..models import Document, DocumentProcessLog, ExtractedData
+from ..processing import ProcessingEnqueueError, enqueue_processing
 from ..schemas import (
     ExtractedInfo,
     ExtractedInfoResponse,
@@ -65,11 +66,11 @@ def _to_summary(document: Document) -> FileSummary:
     )
 
 
-def _parse_document_id(file_id: str) -> UUID:
+def _parse_uuid(file_id: str, detail: str) -> UUID:
     try:
         return UUID(file_id)
     except ValueError:
-        raise HTTPException(status_code=404, detail="Extracted data not found") from None
+        raise HTTPException(status_code=404, detail=detail) from None
 
 
 def _extracted_data_response(record: ExtractedData) -> ExtractedInfoResponse:
@@ -255,8 +256,8 @@ async def get_processing_status(
     return ProcessingStatusBatchResponse(items=items)
 
 
-# The status and reprocess endpoints are stubs until processing is implemented.
-# They are intentionally not backed by the database or by any persisted state.
+# The status endpoint is a stub until processing is implemented.
+# It is intentionally not backed by the database or by any persisted state.
 
 @router.get("/files/{file_id}/status", response_model=FileStatusResponse)
 async def get_file_status(file_id: str) -> FileStatusResponse:
@@ -269,12 +270,45 @@ async def get_file_status(file_id: str) -> FileStatusResponse:
 
 
 @router.post("/files/{file_id}/reprocess", response_model=ReprocessResponse)
-async def reprocess_file(file_id: str) -> ReprocessResponse:
+async def reprocess_file(
+    file_id: str, db: AsyncSession = Depends(get_db)
+) -> ReprocessResponse:
+    document_id = _parse_uuid(file_id, "File not found")
+    document = await db.scalar(
+        select(Document).where(Document.id == document_id).with_for_update()
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    if document.status != FileStatus.uploaded.value:
+        raise HTTPException(status_code=409, detail="File has not been uploaded yet")
+
+    latest_log = await db.scalar(
+        select(DocumentProcessLog)
+        .where(DocumentProcessLog.document_id == document.id)
+        .order_by(
+            DocumentProcessLog.created_at.desc(),
+            DocumentProcessLog.serial.desc(),
+        )
+        .limit(1)
+    )
+    if latest_log is not None and latest_log.status in (
+        ProcessingStatus.queued.value,
+        ProcessingStatus.processing.value,
+    ):
+        raise HTTPException(
+            status_code=409, detail="File processing is already queued or running"
+        )
+
+    try:
+        queued_log = await enqueue_processing(db, document)
+    except ProcessingEnqueueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
     return ReprocessResponse(
-        file_id=file_id,
-        status=FileStatus.queued,
-        detail="Stub response: processing is not implemented yet.",
-        updated_at=datetime.now(timezone.utc),
+        file_id=document.id.hex,
+        status=ProcessingStatus.queued,
+        detail="File queued for reprocessing.",
+        updated_at=queued_log.created_at,
     )
 
 
@@ -282,7 +316,9 @@ async def reprocess_file(file_id: str) -> ReprocessResponse:
 async def get_extracted_info(
     file_id: str, db: AsyncSession = Depends(get_db)
 ) -> ExtractedInfoResponse:
-    record = await db.get(ExtractedData, _parse_document_id(file_id))
+    record = await db.get(
+        ExtractedData, _parse_uuid(file_id, "Extracted data not found")
+    )
     if record is None:
         raise HTTPException(status_code=404, detail="Extracted data not found")
     return _extracted_data_response(record)
@@ -294,7 +330,9 @@ async def update_extracted_info(
     body: ExtractedInfoUpdate,
     db: AsyncSession = Depends(get_db),
 ) -> ExtractedInfoResponse:
-    record = await db.get(ExtractedData, _parse_document_id(file_id))
+    record = await db.get(
+        ExtractedData, _parse_uuid(file_id, "Extracted data not found")
+    )
     if record is None:
         raise HTTPException(status_code=404, detail="Extracted data not found")
 

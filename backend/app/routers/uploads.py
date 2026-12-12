@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..models import Document
+from ..processing import ProcessingEnqueueError, enqueue_processing
 from ..schemas import FileStatus
 from ..storage import (
     StorageError,
@@ -17,7 +18,6 @@ from ..storage import (
     UploadTooSmallError,
     get_storage_adapter,
 )
-from ..tasks import process_document
 
 router = APIRouter(tags=["uploads"])
 
@@ -57,7 +57,15 @@ async def upload_file(
         )
         document.status = FileStatus.uploaded.value
         document.uploaded_at = datetime.now(timezone.utc)
-        await db.commit()
+        if adapter.name == "local":
+            try:
+                await enqueue_processing(db, document)
+            except ProcessingEnqueueError:
+                logger.warning(
+                    "Processing was not queued for document %s", document.id.hex
+                )
+        else:
+            await db.commit()
     except UploadRejectedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except UploadTooLargeError as exc:
@@ -73,13 +81,5 @@ async def upload_file(
         raise
     finally:
         await file.close()
-
-    if adapter.name == "local":
-        try:
-            process_document.delay(document.id.hex)
-        except Exception:
-            logger.exception(
-                "Failed to enqueue processing for document %s", document.id.hex
-            )
 
     return Response(status_code=204)

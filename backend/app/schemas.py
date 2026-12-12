@@ -140,6 +140,6 @@ class ExtractedInfoResponse(BaseModel):
 
 class ReprocessResponse(BaseModel):
     file_id: str
-    status: FileStatus
+    status: ProcessingStatus
     detail: str
     updated_at: datetime
