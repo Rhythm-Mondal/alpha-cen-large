@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -16,8 +17,11 @@ from ..storage import (
     UploadTooSmallError,
     get_storage_adapter,
 )
+from ..tasks import process_document
 
 router = APIRouter(tags=["uploads"])
+
+logger = logging.getLogger(__name__)
 
 
 @router.post("/uploads", status_code=204, response_class=Response)
@@ -69,5 +73,13 @@ async def upload_file(
         raise
     finally:
         await file.close()
+
+    if adapter.name == "local":
+        try:
+            process_document.delay(document.id.hex)
+        except Exception:
+            logger.exception(
+                "Failed to enqueue processing for document %s", document.id.hex
+            )
 
     return Response(status_code=204)

@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     local_storage_path: str = "uploads"
     s3_bucket: str = ""
 
+    celery_broker_url: str = "redis://localhost:6379/0"
+
     cors_origins: str = "*"
 
     db_host: str = "localhost"

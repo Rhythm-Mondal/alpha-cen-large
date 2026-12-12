@@ -19,8 +19,22 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build: ./backend
+    image: alpha-cen-large-backend:latest
     restart: unless-stopped
     environment:
       DB_HOST: db
@@ -31,6 +45,7 @@ services:
       STORAGE_BACKEND: "${STORAGE_BACKEND:-local}"
       LOCAL_STORAGE_PATH: /app/uploads
       S3_BUCKET: "${S3_BUCKET:-}"
+      CELERY_BROKER_URL: "redis://redis:6379/0"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -38,7 +53,40 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./backend
+    image: alpha-cen-large-backend:latest
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - celery
+      - -A
+      - app.celery_app
+      - worker
+      - --loglevel=INFO
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: "${POSTGRES_DB:-alpha_cen}"
+      DB_USERNAME: "${POSTGRES_USER:-alpha}"
+      DB_PASSWORD: "${POSTGRES_PASSWORD:-alpha}"
+      STORAGE_BACKEND: "${STORAGE_BACKEND:-local}"
+      LOCAL_STORAGE_PATH: /app/uploads
+      S3_BUCKET: "${S3_BUCKET:-}"
+      CELERY_BROKER_URL: "redis://redis:6379/0"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  redisdata:
   uploads:
